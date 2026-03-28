@@ -1,0 +1,5 @@
+# Optional dependencies for ONNX export/runtime.
+# Install these only if you need tools/export_onnx.py or deploy/ONNXRuntime.
+onnx
+onnxruntime
+onnx-simplifier

@@ -39,13 +39,14 @@ def ious(atlbrs, btlbrs):
     :type atlbrs: list[tlbr] | np.ndarray
     :rtype ious np.ndarray
     """
-    ious = np.zeros((len(atlbrs), len(btlbrs)), dtype=np.float)
+    ious = np.zeros((len(atlbrs), len(btlbrs)), dtype=np.float32)
     if ious.size == 0:
         return ious
 
+    # cython_bbox 0.1.5 expects float64 buffers on recent Python/Numpy builds.
     ious = bbox_ious(
-        np.ascontiguousarray(atlbrs, dtype=np.float),
-        np.ascontiguousarray(btlbrs, dtype=np.float)
+        np.ascontiguousarray(atlbrs, dtype=np.float64),
+        np.ascontiguousarray(btlbrs, dtype=np.float64)
     )
 
     return ious
@@ -73,7 +74,7 @@ def nearest_reid_distance(tracks, detections, metric='cosine'):
     :type detections: list[BaseTrack]
     :rtype cost_matrix np.ndarray
     """
-    cost_matrix = np.zeros((len(tracks), len(detections)), dtype=np.float)
+    cost_matrix = np.zeros((len(tracks), len(detections)), dtype=np.float32)
     if cost_matrix.size == 0:
         return cost_matrix
 
@@ -92,7 +93,7 @@ def mean_reid_distance(tracks, detections, metric='cosine'):
     :type metric: str
     :rtype cost_matrix np.ndarray
     """
-    cost_matrix = np.empty((len(tracks), len(detections)), dtype=np.float)
+    cost_matrix = np.empty((len(tracks), len(detections)), dtype=np.float32)
     if cost_matrix.size == 0:
         return cost_matrix
 

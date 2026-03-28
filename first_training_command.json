@@ -1,0 +1,8 @@
+{
+  "experiment": "demo_pretrained_cpu",
+  "exp_file": "exps/default/yolox_x.py",
+  "checkpoint": "pretrained/yolox_x.pth",
+  "command": "python tools/demo_track.py video --device cpu -f exps/default/yolox_x.py -c pretrained/yolox_x.pth --path videos/palace.mp4 --save_result",
+  "requires_gpu": false,
+  "note": "This command runs a local ByteTrack demo on CPU with the available YOLOX pretrained checkpoint."
+}

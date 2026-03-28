@@ -16,7 +16,6 @@ motmetrics
 filterpy
 h5py
 
-# verified versions
-onnx==1.8.1
-onnxruntime==1.8.0
-onnx-simplifier==0.3.5
+# Optional export/deploy dependencies live in requirements-onnx.txt.
+# Keeping them out of the base install avoids wheel/build failures on newer
+# Python versions when you only need the tracker/runtime code path.

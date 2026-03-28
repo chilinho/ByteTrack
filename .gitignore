@@ -137,5 +137,10 @@ docs/api
 *.onnx
 *.engine
 events.out.tfevents*
-pretrained
-YOLOX_outputs
+YOLOX_outputsdatasets/
+venv/
+pretrained/
+YOLOX_outputs/
+datasets/*
+!datasets/data_path/
+!datasets/data_path/**

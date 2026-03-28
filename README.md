@@ -50,6 +50,15 @@ pip3 install -r requirements.txt
 python3 setup.py develop
 ```
 
+If you are using a newer Python runtime (for example Python 3.12) and only
+need training / evaluation / demo tracking, keep the base install above and
+install ONNX-related packages separately only when you actually need export or
+ONNXRuntime deployment:
+
+```shell
+pip3 install -r requirements-onnx.txt
+```
+
 Step2. Install [pycocotools](https://github.com/cocodataset/cocoapi).
 
 ```shell
