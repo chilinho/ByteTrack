@@ -3,6 +3,7 @@ from collections import deque
 import os
 import os.path as osp
 import copy
+import time
 import torch
 import torch.nn.functional as F
 
@@ -11,6 +12,8 @@ from yolox.tracker import matching
 from .basetrack import BaseTrack, TrackState
 
 class STrack(BaseTrack):
+    # A track is a latent trajectory hypothesis, not just the last detection box.
+    # It stores geometry, confidence, lifecycle state, and the Kalman posterior.
     shared_kalman = KalmanFilter()
     def __init__(self, tlwh, score):
 
@@ -32,6 +35,8 @@ class STrack(BaseTrack):
     @staticmethod
     def multi_predict(stracks):
         if len(stracks) > 0:
+            # ByteTrack predicts every active/lost hypothesis before matching so the
+            # assignment is solved around expected motion, not raw previous boxes.
             multi_mean = np.asarray([st.mean.copy() for st in stracks])
             multi_covariance = np.asarray([st.covariance for st in stracks])
             for i, st in enumerate(stracks):
@@ -155,14 +160,93 @@ class BYTETracker(object):
         self.buffer_size = int(frame_rate / 30.0 * args.track_buffer)
         self.max_time_lost = self.buffer_size
         self.kalman_filter = KalmanFilter()
+        # Aggregate profiling over the whole run. These statistics measure the
+        # tracker only, i.e. the time spent inside BYTETracker.update(...).
+        self.timing_stats = self._empty_timing_stats()
+        self.count_stats = self._empty_count_stats()
+        # Snapshot of the most recent frame, useful for debugging.
+        self.last_timing_stats = {}
+        self.last_count_stats = {}
+        # Full per-frame history used to export CSV traces after a demo/eval run.
+        self.frame_stats_history = []
+
+    @staticmethod
+    def _empty_timing_stats():
+        return {
+            "frames": 0,
+            "total_update_time": 0.0,
+            "preprocess_time": 0.0,
+            "first_association_time": 0.0,
+            "second_association_time": 0.0,
+            "unconfirmed_time": 0.0,
+            "new_track_time": 0.0,
+            "state_update_time": 0.0,
+        }
+
+    @staticmethod
+    def _empty_count_stats():
+        return {
+            "frames": 0,
+            "high_score_detections": 0,
+            "low_score_detections": 0,
+            "first_matches": 0,
+            "second_matches": 0,
+            "unconfirmed_matches": 0,
+            "new_tracks": 0,
+            "lost_tracks": 0,
+            "removed_tracks": 0,
+            "output_tracks": 0,
+        }
+
+    def _accumulate_stats(self, stats, frame_stats):
+        # Accumulate per-frame values into a run-level summary.
+        stats["frames"] += 1
+        for key, value in frame_stats.items():
+            stats[key] += value
+
+    @staticmethod
+    def _with_averages(stats):
+        # Return both totals and per-frame averages in one object to simplify
+        # logging and JSON export.
+        summary = dict(stats)
+        frames = max(stats["frames"], 1)
+        for key, value in stats.items():
+            if key == "frames":
+                continue
+            summary["avg_" + key] = value / frames
+        return summary
+
+    def get_timing_stats(self):
+        return self._with_averages(self.timing_stats)
+
+    def get_count_stats(self):
+        return self._with_averages(self.count_stats)
+
+    def get_frame_stats_history(self):
+        # Return a shallow copy so callers can export statistics without
+        # mutating the tracker internals.
+        return list(self.frame_stats_history)
 
     def update(self, output_results, img_info, img_size):
+        # Start a tracker-only timer. Detector inference is measured elsewhere.
+        frame_start = time.perf_counter()
         self.frame_id += 1
         activated_starcks = []
         refind_stracks = []
         lost_stracks = []
         removed_stracks = []
+        frame_timing = {
+            "preprocess_time": 0.0,
+            "first_association_time": 0.0,
+            "second_association_time": 0.0,
+            "unconfirmed_time": 0.0,
+            "new_track_time": 0.0,
+            "state_update_time": 0.0,
+        }
 
+        # Preprocess tracker inputs: decode detection tensors and rescale boxes
+        # from network resolution back to the original image geometry.
+        preprocess_start = time.perf_counter()
         if output_results.shape[1] == 5:
             scores = output_results[:, 4]
             bboxes = output_results[:, :4]
@@ -191,7 +275,9 @@ class BYTETracker(object):
         else:
             detections = []
 
-        ''' Add newly detected tracklets to tracked_stracks'''
+        # Split current hypotheses between confirmed trajectories and one-frame
+        # tracklets. Unconfirmed tracklets are treated separately because they are
+        # the most likely false positives.
         unconfirmed = []
         tracked_stracks = []  # type: list[STrack]
         for track in self.tracked_stracks:
@@ -199,15 +285,19 @@ class BYTETracker(object):
                 unconfirmed.append(track)
             else:
                 tracked_stracks.append(track)
+        frame_timing["preprocess_time"] = time.perf_counter() - preprocess_start
 
-        ''' Step 2: First association, with high score detection boxes'''
+        # Step 2: conservative association with high-confidence detections. This
+        # pass updates the most reliable trajectories first.
+        first_assoc_start = time.perf_counter()
         strack_pool = joint_stracks(tracked_stracks, self.lost_stracks)
-        # Predict the current location with KF
+        # Kalman prediction propagates each trajectory hypothesis one frame ahead.
         STrack.multi_predict(strack_pool)
         dists = matching.iou_distance(strack_pool, detections)
         if not self.args.mot20:
             dists = matching.fuse_score(dists, detections)
         matches, u_track, u_detection = matching.linear_assignment(dists, thresh=self.args.match_thresh)
+        first_match_count = len(matches)
 
         for itracked, idet in matches:
             track = strack_pool[itracked]
@@ -218,11 +308,12 @@ class BYTETracker(object):
             else:
                 track.re_activate(det, self.frame_id, new_id=False)
                 refind_stracks.append(track)
+        frame_timing["first_association_time"] = time.perf_counter() - first_assoc_start
 
-        ''' Step 3: Second association, with low score detection boxes'''
-        # association the untrack to the low score detections
+        # Step 3: ByteTrack's key idea. Unmatched tracked states are allowed to
+        # recover using intermediate-score detections if the geometry is coherent.
+        second_assoc_start = time.perf_counter()
         if len(dets_second) > 0:
-            '''Detections'''
             detections_second = [STrack(STrack.tlbr_to_tlwh(tlbr), s) for
                           (tlbr, s) in zip(dets_second, scores_second)]
         else:
@@ -230,6 +321,7 @@ class BYTETracker(object):
         r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
         dists = matching.iou_distance(r_tracked_stracks, detections_second)
         matches, u_track, u_detection_second = matching.linear_assignment(dists, thresh=0.5)
+        second_match_count = len(matches)
         for itracked, idet in matches:
             track = r_tracked_stracks[itracked]
             det = detections_second[idet]
@@ -245,13 +337,17 @@ class BYTETracker(object):
             if not track.state == TrackState.Lost:
                 track.mark_lost()
                 lost_stracks.append(track)
+        frame_timing["second_association_time"] = time.perf_counter() - second_assoc_start
 
-        '''Deal with unconfirmed tracks, usually tracks with only one beginning frame'''
+        # Step 4: one-frame hypotheses are filtered with a dedicated association
+        # pass to avoid promoting transient false alarms into stable identities.
+        unconfirmed_start = time.perf_counter()
         detections = [detections[i] for i in u_detection]
         dists = matching.iou_distance(unconfirmed, detections)
         if not self.args.mot20:
             dists = matching.fuse_score(dists, detections)
         matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=0.7)
+        unconfirmed_match_count = len(matches)
         for itracked, idet in matches:
             unconfirmed[itracked].update(detections[idet], self.frame_id)
             activated_starcks.append(unconfirmed[itracked])
@@ -259,15 +355,23 @@ class BYTETracker(object):
             track = unconfirmed[it]
             track.mark_removed()
             removed_stracks.append(track)
+        frame_timing["unconfirmed_time"] = time.perf_counter() - unconfirmed_start
 
-        """ Step 4: Init new stracks"""
+        # Step 5: birth new tracks only from sufficiently confident detections.
+        # The birth threshold is intentionally stricter than the recovery path.
+        new_track_start = time.perf_counter()
+        new_track_count = 0
         for inew in u_detection:
             track = detections[inew]
             if track.score < self.det_thresh:
                 continue
             track.activate(self.kalman_filter, self.frame_id)
             activated_starcks.append(track)
-        """ Step 5: Update state"""
+            new_track_count += 1
+        frame_timing["new_track_time"] = time.perf_counter() - new_track_start
+
+        # Step 6: update the global tracker state and age out stale lost tracks.
+        state_update_start = time.perf_counter()
         for track in self.lost_stracks:
             if self.frame_id - track.end_frame > self.max_time_lost:
                 track.mark_removed()
@@ -283,8 +387,39 @@ class BYTETracker(object):
         self.lost_stracks = sub_stracks(self.lost_stracks, self.removed_stracks)
         self.removed_stracks.extend(removed_stracks)
         self.tracked_stracks, self.lost_stracks = remove_duplicate_stracks(self.tracked_stracks, self.lost_stracks)
-        # get scores of lost tracks
+        # Only activated tracks are emitted as valid online trajectories.
         output_stracks = [track for track in self.tracked_stracks if track.is_activated]
+        frame_timing["state_update_time"] = time.perf_counter() - state_update_start
+        frame_timing["total_update_time"] = time.perf_counter() - frame_start
+
+        frame_counts = {
+            "high_score_detections": len(dets),
+            "low_score_detections": len(dets_second),
+            "first_matches": first_match_count,
+            "second_matches": second_match_count,
+            "unconfirmed_matches": unconfirmed_match_count,
+            "new_tracks": new_track_count,
+            "lost_tracks": len(lost_stracks),
+            "removed_tracks": len(removed_stracks),
+            "output_tracks": len(output_stracks),
+        }
+        self.last_timing_stats = dict(frame_timing)
+        self.last_count_stats = dict(frame_counts)
+        self._accumulate_stats(self.timing_stats, frame_timing)
+        self._accumulate_stats(self.count_stats, frame_counts)
+        # Keep a per-frame trace so later analysis can identify where the second
+        # association is useful and which frames are computationally expensive.
+        self.frame_stats_history.append({
+            "frame_id": self.frame_id,
+            "total_update_time_ms": frame_timing["total_update_time"] * 1000.0,
+            "preprocess_time_ms": frame_timing["preprocess_time"] * 1000.0,
+            "first_association_time_ms": frame_timing["first_association_time"] * 1000.0,
+            "second_association_time_ms": frame_timing["second_association_time"] * 1000.0,
+            "unconfirmed_time_ms": frame_timing["unconfirmed_time"] * 1000.0,
+            "new_track_time_ms": frame_timing["new_track_time"] * 1000.0,
+            "state_update_time_ms": frame_timing["state_update_time"] * 1000.0,
+            **frame_counts,
+        })
 
         return output_stracks
 

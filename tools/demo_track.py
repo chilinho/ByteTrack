@@ -1,4 +1,6 @@
 import argparse
+import csv
+import json
 import os
 import os.path as osp
 import time
@@ -82,6 +84,14 @@ def make_parser():
     parser.add_argument("--track_buffer", type=int, default=30, help="the frames for keep lost tracks")
     parser.add_argument("--match_thresh", type=float, default=0.8, help="matching threshold for tracking")
     parser.add_argument(
+        "--tracker_tag",
+        type=str,
+        default="baseline",
+        # This label is exported with the tracker statistics so multiple runs
+        # can be compared later without guessing which code variant produced them.
+        help="label used to identify the tracker variant in exported statistics",
+    )
+    parser.add_argument(
         "--aspect_ratio_thresh", type=float, default=1.6,
         help="threshold for filtering out boxes of which aspect ratio are above the given value."
     )
@@ -112,6 +122,83 @@ def write_results(filename, results):
                 line = save_format.format(frame=frame_id, id=track_id, x1=round(x1, 1), y1=round(y1, 1), w=round(w, 1), h=round(h, 1), s=round(score, 2))
                 f.write(line)
     logger.info('save results to {}'.format(filename))
+
+
+def log_tracker_statistics(tracker):
+    # Human-readable console summary of the tracker-only runtime and behavior.
+    timing = tracker.get_timing_stats()
+    counts = tracker.get_count_stats()
+    if timing["frames"] == 0:
+        return
+
+    logger.info(
+        "BYTETracker timing: total={:.3f}s over {} frames, avg={:.3f} ms/frame, "
+        "preprocess={:.3f}, first_assoc={:.3f}, second_assoc={:.3f}, "
+        "unconfirmed={:.3f}, new_tracks={:.3f}, state_update={:.3f}".format(
+            timing["total_update_time"],
+            timing["frames"],
+            timing["avg_total_update_time"] * 1000.0,
+            timing["avg_preprocess_time"] * 1000.0,
+            timing["avg_first_association_time"] * 1000.0,
+            timing["avg_second_association_time"] * 1000.0,
+            timing["avg_unconfirmed_time"] * 1000.0,
+            timing["avg_new_track_time"] * 1000.0,
+            timing["avg_state_update_time"] * 1000.0,
+        )
+    )
+    logger.info(
+        "BYTETracker counts: avg_high_det={:.2f}, avg_low_det={:.2f}, "
+        "avg_first_matches={:.2f}, avg_second_matches={:.2f}, "
+        "avg_unconfirmed_matches={:.2f}, avg_new_tracks={:.2f}, "
+        "avg_lost={:.2f}, avg_removed={:.2f}, avg_output_tracks={:.2f}".format(
+            counts["avg_high_score_detections"],
+            counts["avg_low_score_detections"],
+            counts["avg_first_matches"],
+            counts["avg_second_matches"],
+            counts["avg_unconfirmed_matches"],
+            counts["avg_new_tracks"],
+            counts["avg_lost_tracks"],
+            counts["avg_removed_tracks"],
+            counts["avg_output_tracks"],
+        )
+    )
+
+
+def write_tracker_statistics(filename, tracker):
+    # Export the full per-frame trace to CSV for later plotting/analysis.
+    frame_stats = tracker.get_frame_stats_history()
+    if not frame_stats:
+        return
+
+    fieldnames = list(frame_stats[0].keys())
+    with open(filename, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(frame_stats)
+    logger.info("save tracker statistics to {}".format(filename))
+
+
+def write_tracker_summary(filename, tracker, args):
+    # Export one compact JSON summary per run. This is easier to compare across
+    # tracker variants than parsing the raw logs.
+    timing = tracker.get_timing_stats()
+    counts = tracker.get_count_stats()
+    if timing["frames"] == 0:
+        return
+
+    payload = {
+        "tracker_tag": args.tracker_tag,
+        "demo": args.demo,
+        "path": args.path,
+        "device": str(args.device),
+        "exp_file": args.exp_file,
+        "checkpoint": args.ckpt,
+        "timing": timing,
+        "counts": counts,
+    }
+    with open(filename, "w") as f:
+        json.dump(payload, f, indent=2)
+    logger.info("save tracker summary to {}".format(filename))
 
 
 class Predictor(object):
@@ -231,6 +318,13 @@ def image_demo(predictor, vis_folder, current_time, args):
         with open(res_file, 'w') as f:
             f.writelines(results)
         logger.info(f"save results to {res_file}")
+        # Save both the detailed per-frame CSV and the compact JSON summary next
+        # to the usual tracking output file.
+        stats_file = osp.join(vis_folder, f"{timestamp}_tracker_stats.csv")
+        write_tracker_statistics(stats_file, tracker)
+        summary_file = osp.join(vis_folder, f"{timestamp}_tracker_summary.json")
+        write_tracker_summary(summary_file, tracker, args)
+    log_tracker_statistics(tracker)
 
 
 def imageflow_demo(predictor, vis_folder, current_time, args):
@@ -296,6 +390,13 @@ def imageflow_demo(predictor, vis_folder, current_time, args):
         with open(res_file, 'w') as f:
             f.writelines(results)
         logger.info(f"save results to {res_file}")
+        # Save both the detailed per-frame CSV and the compact JSON summary next
+        # to the usual tracking output file.
+        stats_file = osp.join(vis_folder, f"{timestamp}_tracker_stats.csv")
+        write_tracker_statistics(stats_file, tracker)
+        summary_file = osp.join(vis_folder, f"{timestamp}_tracker_summary.json")
+        write_tracker_summary(summary_file, tracker, args)
+    log_tracker_statistics(tracker)
 
 
 def main(exp, args):
