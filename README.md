@@ -4,6 +4,24 @@
 
 [![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/bytetrack-multi-object-tracking-by-1/multi-object-tracking-on-mot20-1)](https://paperswithcode.com/sota/multi-object-tracking-on-mot20-1?p=bytetrack-multi-object-tracking-by-1)
 
+## Personal Research Contributions
+
+This repository extends the original ByteTrack implementation
+with experimental research focused on:
+
+- Multi-object tracking (MOT).
+- Fine-grained runtime profiling.
+- Computational efficiency analysis.
+- High-confidence and low-confidence data association.
+- Experimental data collection and analysis.
+
+**[Read my research contributions and experimental results](./RESEARCH_CONTRIBUTIONS.md)**
+
+The original ByteTrack documentation is preserved below
+to acknowledge the work of its original authors.
+
+---
+
 #### ByteTrack is a simple, fast and strong multi-object tracker.
 
 <p align="center"><img src="assets/sota.png" width="500"/></p>
